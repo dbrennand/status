@@ -3,37 +3,39 @@
 ## Goal
 
 Deploy a small Gatus-based status page on AWS at a configurable domain, initially
-`status.ansible.community`. Ansible will manage the AWS infrastructure and the
-application host. DNS records will be created outside this project.
+`status.ansible.community`. Ansible will manage the EC2 host and application.
+The VPC and network resources are managed outside this project. DNS records will
+also be created outside this project.
 
 ## Proposed architecture
 
 - One Ubuntu 24.04 ARM64 EC2 instance (`t4g.small`) with an encrypted 16 GB gp3
   root volume.
-- An Ansible-managed VPC with one public subnet, an internet gateway, a route
-  table, and a security group.
+- The EC2 instance uses a subnet and security group managed outside this
+  project. Their IDs are supplied to the protected provisioning workflow.
 - A tagged Elastic IP attached to the instance. The provisioning playbook will
   print this IP; an operator will create the DNS record externally.
 - Docker Compose runs Gatus and Caddy. Gatus stores history in a persistent
   SQLite volume. Caddy proxies HTTPS traffic to Gatus and obtains and renews
   certificates automatically through Let's Encrypt.
-- The security group exposes TCP 80 and 443 publicly. It has no inbound SSH
-  rule. Ansible and GitHub Actions connect to the instance through AWS Systems
-  Manager (SSM). Gatus port 8080 is only exposed inside the Docker network.
+- The externally managed security group must expose TCP 80 and 443 publicly
+  and must not allow inbound SSH. UDP 443 is needed for HTTP/3. Ansible and
+  GitHub Actions connect to the instance through AWS Systems Manager (SSM).
+  Gatus port 8080 is only exposed inside the Docker network.
 - The EC2 instance has an IAM role with `AmazonSSMManagedInstanceCore` attached.
   Ansible's SSM connection uses a private S3 bucket for file transfer.
 - A GitHub Actions OIDC provider and two least-privilege roles are created once
   with AWS CLI commands using an operator's AWS identity: a protected
   provisioning role and a routine application deployment role.
-- The provisioning role manages AWS infrastructure, including the security
-  group, and is available only through a manually dispatched workflow in a
-  protected GitHub Environment with required reviewers.
+- The provisioning role manages the EC2 instance and related resources, but not
+  VPC or network resources. It is available only through a manually dispatched
+  workflow in a protected GitHub Environment with required reviewers.
 - The routine deployment role can deploy the application over SSM but has no
-  permissions to change security groups, routes, or other network resources.
+  permissions to manage AWS infrastructure.
 
 The DNS record for the configured domain must resolve to the Elastic IP, and
-ports 80 and 443 must be reachable from the internet for Let's Encrypt
-certificate issuance.
+ports 80 and 443 must be reachable from the internet through the externally
+managed network for Let's Encrypt certificate issuance.
 
 ## Ansible and application configuration
 
@@ -194,8 +196,7 @@ and review new index digests, then change these pinned values in a pull request.
 │   └── adding-an-endpoint.md
 └── playbooks/
     ├── provision.yml
-    ├── deploy.yml
-    └── destroy.yml
+    └── deploy.yml
 ```
 
 ### File responsibilities
@@ -214,26 +215,24 @@ and review new index digests, then change these pinned values in a pull request.
   below.
 - `inventory/hosts.yml` provides the local Ansible inventory used for AWS
   provisioning.
-- `playbooks/provision.yml` manages networking, security group, SSM transfer
-  bucket, instance role/profile, EC2 instance, and Elastic IP. It runs only
-  through the protected provisioning workflow.
+- `playbooks/provision.yml` manages the SSM transfer bucket, instance
+  role/profile, EC2 instance, and Elastic IP. It takes the externally managed
+  subnet and security group IDs as inputs and runs only through the protected
+  provisioning workflow.
 - `playbooks/deploy.yml` configures the provisioned host over SSM and starts or
   updates the Compose project. It runs with the restricted deployment role.
-- `playbooks/destroy.yml` removes the deployment's AWS resources and runs only
-  through the protected provisioning workflow. Destroying the instance also
-  deletes its local SQLite database and Caddy certificate data.
 - `files/docker-compose.yaml`, `files/Caddyfile`, and
   `files/gatus-config.yaml` are static service definitions copied unchanged to
   the host.
 - `.github/CODEOWNERS` requires designated infrastructure owners to review
-  provisioning and destroy playbooks, infrastructure defaults, and workflow changes;
+  provisioning playbooks, infrastructure defaults, and workflow changes;
   branch protection will require those reviews.
 - `ansible.cfg`, `.gitignore`, and `README.md` provide project defaults,
   exclude local settings and environments, and document setup, the one-time
   AWS CLI OIDC bootstrap, and lifecycle commands.
 - `.github/workflows/validate.yml`, `provision.yml`, and `deploy.yml` validate
-  changes, apply infrastructure through a protected role, and deploy app
-  updates through a restricted role.
+  changes, provision the EC2 host and related resources through a protected
+  role, and deploy app updates through a restricted role.
 - `mkdocs.yml` configures MkDocs navigation and the Ansible theme.
 - `.readthedocs.yaml` configures Read the Docs to build the MkDocs site using
   uv and the `docs` dependency group.
@@ -245,31 +244,32 @@ and review new index digests, then change these pinned values in a pull request.
 ## Playbook design
 
 All playbooks start from a local inventory with `localhost` using the local
-connection and use `amazon.aws` modules for AWS API calls. Provisioning and
-teardown use the protected infrastructure workflow and role. Application
-deployment uses the restricted deployment role.
+connection and use `amazon.aws` modules for AWS API calls. EC2 provisioning uses
+the protected infrastructure workflow and role; network resources are managed
+elsewhere. Application deployment uses the restricted deployment role.
 
 ### `playbooks/provision.yml`
 
 Runs against `localhost` and creates or reconciles the AWS resources in this
 order:
 
-1. Assert the required `SSM_TRANSFER_BUCKET` value is present.
+1. Assert the required `SSM_TRANSFER_S3_BUCKET`, `EC2_SUBNET_ID`, and
+   `EC2_SECURITY_GROUP_ID` values are present.
 2. Create the private SSM transfer bucket with public access blocked, encryption
    enabled, and versioning disabled.
-3. Create the VPC, public subnet, internet gateway, default route, and security
-   group. The only public inbound rules are TCP 80, TCP 443, and UDP 443; there
-   is no SSH rule. Select the subnet availability zone from `aws_region`.
-4. Create the EC2 SSM role and instance profile.
-5. Resolve the current Ubuntu 24.04 ARM64 AMI through [Canonical's public SSM
+3. Create the EC2 SSM role and instance profile.
+4. Resolve the current Ubuntu 24.04 ARM64 AMI through [Canonical's public SSM
    parameter](https://documentation.ubuntu.com/aws/aws-how-to/instances/build-cloudformation-templates/),
-   then create or update the tagged EC2 instance with an encrypted gp3 root
-   volume and the SSM instance profile.
-6. Allocate and associate the Elastic IP. Wait until EC2 reports the instance
+   then create or update the tagged EC2 instance in the supplied subnet and
+   security group, with an encrypted gp3 root volume and the SSM instance
+   profile.
+5. Allocate and associate the Elastic IP. Wait until EC2 reports the instance
    as managed and online in SSM, then print its instance ID and Elastic IP.
 
-This playbook owns AWS resource changes only. It does not install Docker or
-deploy the status page; those steps use the restricted deployment role.
+This playbook owns EC2 and supporting AWS resource changes only. It does not
+manage VPC, subnet, route, internet gateway, or security group resources, and it
+does not install Docker or deploy the status page; those steps use the
+restricted deployment role.
 
 ### `playbooks/deploy.yml`
 
@@ -283,17 +283,6 @@ copy the three static files from `files/`. Run
 `community.docker.docker_compose_v2` with `project_src` and
 `STATUS_DOMAIN: "{{ status_domain }}"` in the task environment. The playbook
 does not call AWS APIs that can change networking or security groups.
-
-### `playbooks/destroy.yml`
-
-Runs against `localhost` with the protected provisioning role and requires an
-explicit `confirm_destroy_status: true` extra variable. Find resources by
-project tags, terminate the instance, disassociate and release its Elastic IP,
-then remove the instance profile and role, security group, subnet, route table,
-internet gateway, and VPC in dependency order. Remove the SSM transfer bucket
-only after deleting its temporary objects. Print a final summary of removed
-resources. The GitHub workflow must expose this playbook as a separate manual
-teardown operation in the protected `infrastructure` Environment.
 
 ## Dependency configuration sketch
 
@@ -330,18 +319,14 @@ aws_region: eu-central-1
 status_domain: status.ansible.community
 project_src: /opt/status
 
-# The first AZ name is a default and can be overridden for the account.
-availability_zone: "{{ aws_region }}a"
-
 ec2_instance_type: t4g.small
 ec2_ami_ssm_parameter: /aws/service/canonical/ubuntu/server/noble/stable/current/arm64/hvm/ebs-gp3/ami-id
 ec2_root_volume_size_gib: 16
 
-vpc_cidr: 10.42.0.0/16
-public_subnet_cidr: 10.42.1.0/24
-
 ssm_instance_role_name: status-ec2-ssm
-ssm_transfer_bucket_name: "{{ lookup('ansible.builtin.env', 'SSM_TRANSFER_BUCKET') }}"
+ssm_transfer_bucket_name: "{{ lookup('ansible.builtin.env', 'SSM_TRANSFER_S3_BUCKET') }}"
+ec2_subnet_id: "{{ lookup('ansible.builtin.env', 'EC2_SUBNET_ID') }}"
+ec2_security_group_id: "{{ lookup('ansible.builtin.env', 'EC2_SECURITY_GROUP_ID') }}"
 
 aws_resource_tags:
   Project: "{{ project_name }}"
@@ -349,35 +334,25 @@ aws_resource_tags:
   ManagedBy: Ansible
   Environment: production
 
-security_group_ingress_rules:
-  - proto: tcp
-    ports: [80, 443]
-    cidr_ip: 0.0.0.0/0
-    rule_desc: Public HTTP and HTTPS
-  - proto: udp
-    ports: 443
-    cidr_ip: 0.0.0.0/0
-    rule_desc: Public HTTP/3 over QUIC
-
-security_group_egress_rules:
-  - proto: "-1"
-    cidr_ip: 0.0.0.0/0
-    rule_desc: Outbound access for SSM, package updates, and containers
 ```
 
 The instance profile uses the same name as `ssm_instance_role_name`, avoiding
 two values for one resource pair. The playbook selects the profile and attaches
-the AWS managed `AmazonSSMManagedInstanceCore` policy. The `SSM_TRANSFER_BUCKET`
-environment variable must be set in the workflow before Ansible runs; the
-provisioning playbook asserts it is non-empty before creating resources.
+the AWS managed `AmazonSSMManagedInstanceCore` policy. The `SSM_TRANSFER_S3_BUCKET`
+environment variable and the externally managed subnet and security group IDs
+must be set in the `infrastructure` Environment before Ansible runs. The
+provisioning playbook asserts these values are non-empty before creating
+resources.
 
 GitHub Environment variables are configuration, not credentials:
 
 | Variable                 | Environment(s)   | Purpose                                                                       |
 | ------------------------ | ---------------- | ----------------------------------------------------------------------------- |
 | `AWS_REGION`             | Both             | Region for OIDC setup; keep in sync with `aws_region`.                        |
-| `SSM_TRANSFER_BUCKET`    | Both             | Same unique private bucket name in both environments; used for SSM transfers. |
-| `AWS_PROVISION_ROLE_ARN` | `infrastructure` | OIDC role ARN for provisioning and teardown.                                  |
+| `SSM_TRANSFER_S3_BUCKET` | Both             | Same unique private bucket name in both environments; used for SSM transfers. |
+| `EC2_SUBNET_ID`          | `infrastructure` | Existing subnet in which to launch the status instance.                       |
+| `EC2_SECURITY_GROUP_ID`  | `infrastructure` | Existing security group to attach to the status instance.                     |
+| `AWS_PROVISION_ROLE_ARN` | `infrastructure` | OIDC role ARN for EC2 and supporting resource provisioning.                   |
 | `AWS_DEPLOY_ROLE_ARN`    | `production`     | OIDC role ARN for routine application deployment.                             |
 
 The bucket name identifies a resource; it does not grant access. The bucket
@@ -389,12 +364,12 @@ Ansible connection values are assembled for the discovered EC2 instance by
 `deploy.yml`; they do not belong in `group_vars/all.yml` because the local
 controller play also uses that file:
 
-| Runtime variable              | Value source                                            |
-| ----------------------------- | ------------------------------------------------------- |
-| `ansible_connection`          | Set to `amazon.aws.aws_ssm` on the in-memory host.      |
-| `ansible_aws_ssm_instance_id` | EC2 instance ID discovered by the local play.           |
-| `ansible_aws_ssm_bucket_name` | `ssm_transfer_bucket_name` from `SSM_TRANSFER_BUCKET`.  |
-| `STATUS_DOMAIN`               | `status_domain`, passed as task environment to Compose. |
+| Runtime variable              | Value source                                              |
+| ----------------------------- | --------------------------------------------------------- |
+| `ansible_connection`          | Set to `amazon.aws.aws_ssm` on the in-memory host.        |
+| `ansible_aws_ssm_instance_id` | EC2 instance ID discovered by the local play.             |
+| `ansible_aws_ssm_bucket_name` | `ssm_transfer_bucket_name` from `SSM_TRANSFER_S3_BUCKET`. |
+| `STATUS_DOMAIN`               | `status_domain`, passed as task environment to Compose.   |
 
 ## GitOps and GitHub Actions
 
@@ -407,13 +382,14 @@ controller play also uses that file:
 - The OIDC provider and both roles are created once using documented AWS CLI
   commands. After bootstrap, workflows use OIDC and do not need static AWS keys.
 - `provision.yml` runs only by manual dispatch from the protected default branch
-  and uses the `infrastructure` Environment with required reviewers. It can
-  change AWS infrastructure, including the security group.
+  and uses the `infrastructure` Environment with required reviewers. It manages
+  the EC2 instance and related resources, using externally managed subnet and
+  security group IDs; it cannot change network resources.
 - `deploy.yml` uses the `production` Environment and the restricted role. Its
   AWS policy allows SSM access to the tagged status instance and required S3
-  transfers, but grants no security-group, route, or VPC mutation permissions.
-- Branch protection requires code-owner review for changes to provisioning and
-  destroy playbooks, infrastructure defaults, and workflows. Required reviews apply
+  transfers, but grants no infrastructure mutation permissions.
+- Branch protection requires code-owner review for changes to provisioning
+  playbooks, infrastructure defaults, and workflows. Required reviews apply
   before either workflow can run changed code.
 - The deployment workflow installs the AWS Session Manager plugin and uses the
   `amazon.aws.aws_ssm` connection. The EC2 instance runs the SSM Agent and has
@@ -441,12 +417,12 @@ controller play also uses that file:
 - Uses the protected GitHub `infrastructure` Environment with required
   reviewers and branch restrictions.
 - Receives `id-token: write` only in its provisioning job, assumes
-  `AWS_PROVISION_ROLE_ARN`, exports `AWS_REGION` and `SSM_TRANSFER_BUCKET` to
-  Ansible, and runs `playbooks/provision.yml` (or `playbooks/destroy.yml` with
-  `confirm_destroy_status: true` for an explicitly requested teardown).
-- The provisioning role is the only GitHub Actions role with permission to
-  create or modify the VPC, routes, security group, EC2 instance, Elastic IP,
-  instance profile, or SSM transfer bucket.
+  `AWS_PROVISION_ROLE_ARN`, exports `AWS_REGION`, `SSM_TRANSFER_S3_BUCKET`,
+  `EC2_SUBNET_ID`, and `EC2_SECURITY_GROUP_ID` to Ansible, and runs
+  `playbooks/provision.yml`.
+- The provisioning role can create or modify the EC2 instance, Elastic IP,
+  instance profile, and SSM transfer bucket. It does not manage VPCs, subnets,
+  routes, internet gateways, or security groups.
 
 ### `deploy.yml`
 
@@ -500,7 +476,7 @@ jobs:
       - name: Deploy with Ansible over SSM
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
-          SSM_TRANSFER_BUCKET: ${{ vars.SSM_TRANSFER_BUCKET }}
+          SSM_TRANSFER_S3_BUCKET: ${{ vars.SSM_TRANSFER_S3_BUCKET }}
         run: >-
           uv run ansible-playbook playbooks/deploy.yml
           -e "aws_region=$AWS_REGION"
@@ -522,7 +498,8 @@ jobs:
 - The `adding-an-endpoint.md` guide will show the endpoint YAML fields, how to
   set a useful interval and conditions, how to keep names/groups consistent,
   and the pull-request deployment flow. The architecture page will distinguish
-  the DNS record managed externally from the AWS infrastructure managed here.
+  the DNS and network resources managed externally from the EC2 infrastructure
+  managed here.
 
 The planned MkDocs navigation is:
 
@@ -560,13 +537,15 @@ interpreter, so the project uses Python 3.14 for both development and RTD builds
 
 ## Deployment prerequisites
 
-- An AWS provisioning role with permissions for the VPC, subnet, gateway, route
-  table, security group, EC2 instance, Elastic IP, SSM bucket, and instance
-  profile. GitHub Actions assumes it only through the protected infrastructure
-  Environment.
+- An AWS provisioning role with permissions for the EC2 instance, Elastic IP,
+  SSM bucket, and instance profile. GitHub Actions assumes it only through the
+  protected infrastructure Environment.
+- An existing subnet and security group in the target VPC, supplied as
+  `EC2_SUBNET_ID` and `EC2_SECURITY_GROUP_ID` in the protected `infrastructure`
+  Environment. The external network must route internet traffic and allow
+  inbound TCP 80/443 and UDP 443, with no inbound SSH rule.
 - A separate AWS deployment role with permissions for SSM access to the status
-  instance and SSM transfer bucket operations. It cannot mutate networking or
-  security-group resources.
+  instance and SSM transfer bucket operations. It cannot mutate infrastructure.
 - Initial operator AWS credentials to bootstrap the GitHub OIDC roles. These are
   not stored in the repository or used by regular GitHub Actions runs.
 - The one-time AWS CLI bootstrap creates both GitHub OIDC roles and their
@@ -579,18 +558,18 @@ interpreter, so the project uses Python 3.14 for both development and RTD builds
 - Install Python dependencies with uv and install the Ansible collections from
   `requirements.yml`.
 - Review tracked infrastructure defaults in `group_vars/all.yml`; configure
-  `AWS_REGION` and `SSM_TRANSFER_BUCKET` in both protected GitHub Environments,
+  `AWS_REGION` and `SSM_TRANSFER_S3_BUCKET` in both protected GitHub Environments,
+  `EC2_SUBNET_ID` and `EC2_SECURITY_GROUP_ID` in `infrastructure`,
   `AWS_PROVISION_ROLE_ARN` in `infrastructure`, and `AWS_DEPLOY_ROLE_ARN` in
   `production`.
 - Run the documented AWS CLI bootstrap commands once with operator credentials
   to create the GitHub OIDC provider and both roles.
 - Run the manually dispatched provisioning workflow and approve it in the
-  `infrastructure` Environment. It provisions the AWS resources and prints the
-  Elastic IP. Create the external DNS A record for `status_domain`.
+  `infrastructure` Environment. It provisions the EC2 instance and supporting
+  resources in the supplied subnet and security group, then prints the Elastic
+  IP. Create the external DNS A record for `status_domain`.
 - Merge changes to the protected deployment branch and approve the GitHub
   `production` Environment deployment. The routine workflow assumes only the
   restricted role, connects to EC2 over SSM, and deploys the application.
 - Re-run deploy to apply configuration changes and pull the digest-pinned
   containers.
-- Run destroy only when the environment should be removed; this deletes the
-  instance and its persistent data volumes.
